@@ -2,7 +2,7 @@
   "use strict";
 
   const CLOUD_API_BASE =
-    "https://low-carbon-shared-api.low-carbon-shared-api.workers.dev";
+    "https://low-carbon-shared-api.pages.dev";
   const useCloudApi =
     window.location.hostname === "shawxn.github.io" && CLOUD_API_BASE;
 
