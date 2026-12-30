@@ -20,7 +20,6 @@
   let lastRevision = -1;
   let lastSyncedState = APP.getState();
   let activeUsers = 0;
-  let serviceAvailable = false;
   const clientId =
     localStorage.getItem(CLIENT_KEY) || createClientId();
   localStorage.setItem(CLIENT_KEY, clientId);
@@ -38,13 +37,11 @@
       const status = document.createElement("span");
       status.id = "sharedStatus";
       status.className = "shared-status";
-      status.textContent = "正在检测运行模式";
+      status.textContent = "未连接共享";
       const adminButton = document.createElement("button");
-      adminButton.id = "sharedAdminButton";
       adminButton.type = "button";
       adminButton.className = "outline-button";
       adminButton.textContent = "管理员";
-      adminButton.hidden = true;
       adminButton.addEventListener("click", openAdminDialog);
       headerActions.prepend(status);
       headerActions.appendChild(adminButton);
@@ -53,7 +50,7 @@
     document.body.insertAdjacentHTML(
       "beforeend",
       `
-        <div class="invite-gate is-hidden" id="inviteGate">
+        <div class="invite-gate" id="inviteGate">
           <div class="invite-panel">
             <span class="invite-kicker">SHARED WORKSPACE</span>
             <h2>进入共享测算工作区</h2>
@@ -116,54 +113,8 @@
       if (event.target.id === "adminDialog") closeAdmin();
     });
 
-    window.setTimeout(() => detectSharedService(), 0);
-  }
-
-  async function detectSharedService() {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 1500);
-    let available = false;
-    try {
-      const response = await fetch("api/info", {
-        cache: "no-store",
-        signal: controller.signal,
-      });
-      if (response.ok) {
-        const payload = await response.json();
-        available =
-          payload?.ok === true &&
-          payload?.service === "low-carbon-shared-workspace";
-      }
-    } catch (error) {
-      available = false;
-    } finally {
-      window.clearTimeout(timer);
-    }
-
-    serviceAvailable = available;
-    if (window.SharedWorkspace) {
-      window.SharedWorkspace.serviceAvailable = available;
-    }
-    const status = document.getElementById("sharedStatus");
-    const adminButton = document.getElementById("sharedAdminButton");
-    const gate = document.getElementById("inviteGate");
-    if (!available) {
-      status.textContent = "单机模式";
-      status.className = "shared-status is-local";
-      if (adminButton) adminButton.hidden = true;
-      gate.classList.add("is-hidden");
-      window.dispatchEvent(new CustomEvent("shared-service-unavailable"));
-      return;
-    }
-
-    status.textContent = "共享服务可用";
-    status.className = "shared-status";
-    if (adminButton) adminButton.hidden = false;
-    window.dispatchEvent(new CustomEvent("shared-service-available"));
     if (inviteCode) {
       joinWorkspace({ silent: true });
-    } else {
-      gate.classList.remove("is-hidden");
     }
   }
 
@@ -209,7 +160,7 @@
         error.message === "邀请码不正确"
           ? "邀请码不正确，请重新输入。"
           : "无法连接共享服务，请通过“启动测算台.bat”打开。";
-      if (serviceAvailable) {
+      if (!silent) {
         document.getElementById("inviteGate").classList.remove("is-hidden");
       }
     } finally {
@@ -302,7 +253,6 @@
   function updateSharedStatus(text, error) {
     const node = document.getElementById("sharedStatus");
     if (!node) return;
-    node.classList.remove("is-local");
     node.textContent = `${text} · ${activeUsers}人`;
     node.classList.toggle("is-error", Boolean(error));
   }
@@ -460,7 +410,6 @@
   }
 
   window.SharedWorkspace = {
-    serviceAvailable: false,
     localChanged,
     syncNow: syncFromServer,
   };

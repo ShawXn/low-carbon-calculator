@@ -20,7 +20,6 @@
     button.type = "button";
     button.className = "outline-button platform-sync-trigger";
     button.textContent = "运营平台同步";
-    button.hidden = true;
     button.addEventListener("click", openDialog);
     headerActions.appendChild(button);
 
@@ -106,18 +105,11 @@
       else stopAutoSync();
     });
 
-    const enablePlatformUi = () => {
-      button.hidden = false;
-    };
-    if (window.SharedWorkspace?.serviceAvailable) {
-      enablePlatformUi();
-    } else {
-      window.addEventListener(
-        "shared-service-available",
-        enablePlatformUi,
-        { once: true },
-      );
-    }
+    platformApi("/api/platform/status")
+      .then((response) => {
+        if (response.connected && autoToggle.checked) startAutoSync();
+      })
+      .catch(() => {});
     window.addEventListener("shared-workspace-ready", async () => {
       await refreshStatus();
       const response = await platformApi("/api/platform/status").catch(

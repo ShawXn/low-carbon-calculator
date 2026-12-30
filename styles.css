@@ -3192,17 +3192,6 @@ details.sheet-section > summary strong {
   background: #ff7868;
 }
 
-.shared-status.is-local {
-  color: #d9e8ee;
-  background: rgba(27, 65, 85, 0.42);
-  border-color: rgba(166, 205, 220, 0.34);
-}
-
-.shared-status.is-local::before {
-  background: #9cb8c5;
-  box-shadow: none;
-}
-
 .invite-gate {
   position: fixed;
   inset: 0;
