@@ -3,4 +3,4 @@
 data/
 shared_config.local.json
 cloudflare-worker/.dev.vars
-cloudflare-worker/.wrangler/
+.wrangler/
