@@ -15,6 +15,8 @@ const ROUTES = new Map([
   ["/api/platform/connect", { method: "POST", auth: "invite" }],
   ["/api/platform/sync", { method: "POST", auth: "invite" }],
   ["/api/platform/disconnect", { method: "POST", auth: "invite" }],
+  ["/api/platform/job/claim", { method: "POST", auth: "invite" }],
+  ["/api/platform/job/complete", { method: "POST", auth: "invite" }],
   ["/api/admin/reset", { method: "POST", auth: "admin" }],
 ]);
 
@@ -66,8 +68,10 @@ export default {
       return json({ ok: false, error: auth.error }, auth.status, {}, cors);
     }
     try {
-      const id = env.WORKSPACE.idFromName("primary");
-      return applyCors(await env.WORKSPACE.get(id).fetch(request), cors);
+      const isPlatform = url.pathname.startsWith("/api/platform/");
+      const namespace = isPlatform ? env.BROKER : env.WORKSPACE;
+      const id = namespace.idFromName(isPlatform ? "platform" : "primary");
+      return applyCors(await namespace.get(id).fetch(request), cors);
     } catch (error) {
       console.error("workspace_request_failed", error);
       return json({ ok: false, error: "internal_error" }, 500, {}, cors);
@@ -170,6 +174,8 @@ export class SharedWorkspace {
     this.clients = new Map();
     this.data = emptyWorkspace();
     this.platformConnection = {};
+    this.platformJobs = new Map();
+    this.platformWaiters = new Map();
     this.writeQueue = Promise.resolve();
     this.ready = context.blockConcurrencyWhile(async () => {
       const [workspace, connection] = await Promise.all([
@@ -227,6 +233,15 @@ export class SharedWorkspace {
     }
     if (path === "/api/platform/sync" && request.method === "POST") {
       return this.syncPlatform(request);
+    }
+    if (path === "/api/platform/job/claim" && request.method === "POST") {
+      return this.claimPlatformJob();
+    }
+    if (
+      path === "/api/platform/job/complete" &&
+      request.method === "POST"
+    ) {
+      return this.completePlatformJob(request);
     }
     if (path === "/api/platform/disconnect" && request.method === "POST") {
       await this.context.storage.delete("platform_connection");
@@ -311,7 +326,11 @@ export class SharedWorkspace {
       if (!token) return json({ ok: false, error: "missing_token" }, 400);
       try {
         const baseUrl = normalizePlatformBaseUrl(body.payload.baseUrl);
-        const result = await testPlatformConnection({ token, baseUrl });
+        const result = await this.runPlatformJob({
+          action: "test",
+          token,
+          baseUrl,
+        });
         this.platformConnection = {
           token,
           baseUrl,
@@ -338,7 +357,8 @@ export class SharedWorkspace {
         return json({ ok: false, error: "platform_not_connected" }, 400);
       }
       try {
-        const result = await syncPlatformHistory({
+        const result = await this.runPlatformJob({
+          action: "syncHistory",
           token,
           baseUrl:
             this.platformConnection.baseUrl || PLATFORM_DEFAULT_BASE,
@@ -359,6 +379,195 @@ export class SharedWorkspace {
         return json({ ok: false, error: errorMessage(error) }, 502);
       }
     });
+  }
+
+  async runPlatformJob(payload) {
+    const now = Date.now();
+    for (const [id, job] of this.platformJobs) {
+      if (now - job.createdAt > 120_000) this.platformJobs.delete(id);
+    }
+    const id = crypto.randomUUID();
+    const completion = new Promise((resolve) => {
+      this.platformWaiters.set(id, resolve);
+    });
+    this.platformJobs.set(id, { id, ...payload, createdAt: now });
+    const timeout = new Promise((resolve) => {
+      setTimeout(() => resolve({ timeout: true }), 110_000);
+    });
+    const result = await Promise.race([completion, timeout]);
+    this.platformWaiters.delete(id);
+    this.platformJobs.delete(id);
+    if (result.timeout) {
+      throw new Error("本机平台代理未响应，请确认代理程序正在运行");
+    }
+    if (!result.ok) throw new Error(result.error || "平台验证失败");
+    return result.result;
+  }
+
+  claimPlatformJob() {
+    const now = Date.now();
+    for (const [id, job] of this.platformJobs) {
+      if (now - job.createdAt > 120_000) {
+        this.platformJobs.delete(id);
+        this.platformWaiters.get(id)?.({ ok: false, error: "平台同步超时" });
+        this.platformWaiters.delete(id);
+      }
+    }
+    let job = null;
+    for (const candidate of this.platformJobs.values()) {
+      if (!candidate.claimed) {
+        candidate.claimed = true;
+        job = candidate;
+        break;
+      }
+    }
+    return json({ ok: true, job });
+  }
+
+  async completePlatformJob(request) {
+    const body = await readJson(request);
+    if (body.error) return json(body, 400);
+    const id = String(body.payload.id || "");
+    const waiter = this.platformWaiters.get(id);
+    if (waiter) {
+      waiter({
+        ok: body.payload.ok === true,
+        result: body.payload.result,
+        error: body.payload.error,
+      });
+    }
+    this.platformJobs.delete(id);
+    return json({ ok: true });
+  }
+}
+
+export class PlatformBroker {
+  constructor(context) {
+    this.context = context;
+    this.connection = {};
+    this.jobs = new Map();
+    this.waiters = new Map();
+    this.ready = context.blockConcurrencyWhile(async () => {
+      const saved = await context.storage.get("platform_connection");
+      this.connection = isRecord(saved) ? saved : {};
+    });
+  }
+
+  async fetch(request) {
+    await this.ready;
+    const path = new URL(request.url).pathname;
+    if (path === "/api/platform/status") {
+      return json({
+        ok: true,
+        connected: Boolean(this.connection.token),
+        baseUrl: this.connection.baseUrl || PLATFORM_DEFAULT_BASE,
+        company: this.connection.company || null,
+      });
+    }
+    if (path === "/api/platform/connect") {
+      const body = await readJson(request);
+      if (body.error) return json(body, 400);
+      const token = String(body.payload.token || "").trim();
+      if (!token) return json({ ok: false, error: "missing_token" }, 400);
+      try {
+        const baseUrl = normalizePlatformBaseUrl(body.payload.baseUrl);
+        const result = await this.runJob({
+          action: "test",
+          token,
+          baseUrl,
+        });
+        this.connection = {
+          token,
+          baseUrl,
+          company: result.company,
+          connectedAt: new Date().toISOString(),
+        };
+        await this.context.storage.put("platform_connection", this.connection);
+        return json({ ok: true, connected: true, result });
+      } catch (error) {
+        return json({ ok: false, error: errorMessage(error) }, 502);
+      }
+    }
+    if (path === "/api/platform/sync") {
+      const body = await readJson(request);
+      if (body.error) return json(body, 400);
+      const token = String(this.connection.token || "").trim();
+      if (!token) {
+        return json({ ok: false, error: "platform_not_connected" }, 400);
+      }
+      try {
+        const result = await this.runJob({
+          action: "syncHistory",
+          token,
+          baseUrl: this.connection.baseUrl || PLATFORM_DEFAULT_BASE,
+          quarter: body.payload.quarter,
+          raceId: body.payload.raceId,
+        });
+        this.connection = {
+          ...this.connection,
+          company: result.company,
+          lastSyncAt: result.syncedAt,
+        };
+        await this.context.storage.put("platform_connection", this.connection);
+        return json({ ok: true, result });
+      } catch (error) {
+        return json({ ok: false, error: errorMessage(error) }, 502);
+      }
+    }
+    if (path === "/api/platform/disconnect") {
+      await this.context.storage.delete("platform_connection");
+      this.connection = {};
+      return json({ ok: true, connected: false });
+    }
+    if (path === "/api/platform/job/claim") {
+      return this.claimJob();
+    }
+    if (path === "/api/platform/job/complete") {
+      const body = await readJson(request);
+      if (body.error) return json(body, 400);
+      const id = String(body.payload.id || "");
+      this.waiters.get(id)?.({
+        ok: body.payload.ok === true,
+        result: body.payload.result,
+        error: body.payload.error,
+      });
+      this.jobs.delete(id);
+      return json({ ok: true });
+    }
+    return json({ ok: false, error: "not_found" }, 404);
+  }
+
+  async runJob(payload) {
+    const now = Date.now();
+    for (const [id, job] of this.jobs) {
+      if (now - job.createdAt > 120_000) this.jobs.delete(id);
+    }
+    const id = crypto.randomUUID();
+    const completion = new Promise((resolve) => this.waiters.set(id, resolve));
+    this.jobs.set(id, { id, ...payload, createdAt: now });
+    const timeout = new Promise((resolve) => {
+      setTimeout(() => resolve({ timeout: true }), 110_000);
+    });
+    const result = await Promise.race([completion, timeout]);
+    this.waiters.delete(id);
+    this.jobs.delete(id);
+    if (result.timeout) {
+      throw new Error("本机平台代理未响应，请确认代理程序正在运行");
+    }
+    if (!result.ok) throw new Error(result.error || "平台验证失败");
+    return result.result;
+  }
+
+  claimJob() {
+    let job = null;
+    for (const candidate of this.jobs.values()) {
+      if (!candidate.claimed) {
+        candidate.claimed = true;
+        job = candidate;
+        break;
+      }
+    }
+    return json({ ok: true, job });
   }
 }
 
@@ -540,14 +749,12 @@ function isPrivateIpv4(host) {
 async function platformRequest(token, baseUrl, path, options = {}) {
   const method = options.method || "GET";
   const url = new URL(baseUrl.replace(/\/+$/, "") + path);
-  const fetchOptions = {
-    method,
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json;charset=UTF-8",
-    },
-    signal: AbortSignal.timeout(20_000),
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    "Content-Type": "application/json;charset=UTF-8",
+    "Accept-Encoding": "identity",
   };
+  let requestBody;
   if (method === "GET" && options.params) {
     for (const [key, value] of Object.entries(
       await encryptedPayload(options.params),
@@ -556,10 +763,30 @@ async function platformRequest(token, baseUrl, path, options = {}) {
     }
   }
   if (method !== "GET" && options.data !== undefined) {
-    fetchOptions.body = JSON.stringify(await encryptedPayload(options.data));
+    requestBody = JSON.stringify(await encryptedPayload(options.data));
   }
-  const response = await fetch(url, fetchOptions);
-  const raw = await response.text();
+  const isIpv4 = /^(\d{1,3}\.){3}\d{1,3}$/.test(url.hostname);
+  let status;
+  let raw;
+  if (isIpv4) {
+    // Workers fetch blocks bare-IP URLs with Cloudflare error 1003. Use a raw
+    // TCP socket for the fixed-IP platform while keeping its original Host.
+    ({ status, body: raw } = await rawHttpRequest(
+      url,
+      method,
+      headers,
+      requestBody,
+    ));
+  } else {
+    const response = await fetch(url, {
+      method,
+      headers,
+      body: requestBody,
+      signal: AbortSignal.timeout(20_000),
+    });
+    status = response.status;
+    raw = await response.text();
+  }
   let body;
   try {
     body = JSON.parse(raw);
@@ -577,10 +804,80 @@ async function platformRequest(token, baseUrl, path, options = {}) {
     }
   }
   return {
-    ok: response.ok && (body?.code === undefined || body.code === 200),
-    status: response.status,
+    ok: status >= 200 && status < 300 &&
+      (body?.code === undefined || body.code === 200),
+    status,
     body,
   };
+}
+
+async function rawHttpRequest(url, method, headers, body) {
+  const port = Number(url.port || 80);
+  const socket = connect({ hostname: url.hostname, port });
+  const writer = socket.writable.getWriter();
+  const payload = body || "";
+  const bodyBytes = encoder.encode(payload);
+  const lines = [
+    `${method} ${url.pathname}${url.search} HTTP/1.1`,
+    `Host: ${url.host}`,
+    "Connection: close",
+    ...Object.entries(headers).map(([key, value]) => `${key}: ${value}`),
+  ];
+  if (body !== undefined) lines.push(`Content-Length: ${bodyBytes.byteLength}`);
+  await writer.write(encoder.encode(`${lines.join("\r\n")}\r\n\r\n`));
+  if (bodyBytes.byteLength) await writer.write(bodyBytes);
+  await writer.close();
+
+  const reader = socket.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+    if (total > MAX_BODY_BYTES) throw new Error("运营平台响应过大");
+  }
+  reader.releaseLock();
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  const response = decoder.decode(merged);
+  const divider = response.indexOf("\r\n\r\n");
+  if (divider < 0) throw new Error("运营平台返回了无效响应");
+  const head = response.slice(0, divider).split("\r\n");
+  const status = Number(head[0].split(" ")[1]);
+  const responseHeaders = {};
+  for (const line of head.slice(1)) {
+    const colon = line.indexOf(":");
+    if (colon > 0) {
+      responseHeaders[line.slice(0, colon).trim().toLowerCase()] =
+        line.slice(colon + 1).trim();
+    }
+  }
+  let responseBody = response.slice(divider + 4);
+  if (responseHeaders["transfer-encoding"]?.includes("chunked")) {
+    responseBody = decodeChunked(responseBody);
+  }
+  return { status, body: responseBody };
+}
+
+function decodeChunked(value) {
+  let output = "";
+  let position = 0;
+  while (position < value.length) {
+    const lineEnd = value.indexOf("\r\n", position);
+    if (lineEnd < 0) break;
+    const size = Number.parseInt(value.slice(position, lineEnd).split(";")[0], 16);
+    position = lineEnd + 2;
+    if (!Number.isFinite(size) || size === 0) break;
+    output += value.slice(position, position + size);
+    position += size + 2;
+  }
+  return output;
 }
 
 function accountNumber(...values) {
@@ -597,7 +894,13 @@ async function testPlatformConnection({ token, baseUrl }) {
     baseUrl,
     "/eovs/student/company/info",
   );
-  if (!info.ok) throw new Error(info.body?.msg || "平台令牌无效或已过期");
+  if (!info.ok) {
+    const detail =
+      info.body?.msg ||
+      info.body?.raw?.replace(/\s+/g, " ").slice(0, 180) ||
+      `HTTP ${info.status}`;
+    throw new Error(`平台验证失败（${info.status}）：${detail}`);
+  }
   const data = info.body.data || {};
   const company = data.company || data;
   return {

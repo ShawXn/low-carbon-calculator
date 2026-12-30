@@ -5,13 +5,17 @@
   "workers_dev": true,
   "preview_urls": false,
   "vars": {
-    "ALLOWED_ORIGINS": "https://shawxn.github.io"
+    "ALLOWED_ORIGINS": "https://shawxn.github.io,https://low-carbon-calculator.pages.dev"
   },
   "durable_objects": {
     "bindings": [
       {
         "name": "WORKSPACE",
         "class_name": "SharedWorkspace"
+      },
+      {
+        "name": "BROKER",
+        "class_name": "PlatformBroker"
       }
     ]
   },
@@ -19,6 +23,10 @@
     {
       "tag": "v1",
       "new_sqlite_classes": ["SharedWorkspace"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["PlatformBroker"]
     }
   ]
 }

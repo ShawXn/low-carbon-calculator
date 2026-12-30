@@ -26,7 +26,9 @@ export default {
     target.hostname = BACKEND_HOST;
     target.port = "";
     const headers = new Headers(request.headers);
-    headers.set("Origin", "https://shawxn.github.io");
+    if (!headers.has("Origin")) {
+      headers.set("Origin", "https://shawxn.github.io");
+    }
     const init = {
       method: request.method,
       headers,

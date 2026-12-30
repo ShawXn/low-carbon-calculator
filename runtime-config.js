@@ -4,7 +4,9 @@
   const CLOUD_API_BASE =
     "https://low-carbon-shared-api.pages.dev";
   const useCloudApi =
-    window.location.hostname === "shawxn.github.io" && CLOUD_API_BASE;
+    ["shawxn.github.io", "low-carbon-calculator.pages.dev"].includes(
+      window.location.hostname,
+    ) && CLOUD_API_BASE;
 
   function apiUrl(path) {
     if (!useCloudApi) return path;
