@@ -753,7 +753,11 @@
 
   async function platformApi(path, options = {}) {
     const inviteCode = sessionStorage.getItem(INVITE_KEY) || "";
-    const response = await fetch(path, {
+    const url =
+      typeof window.SharedWorkspace?.apiUrl === "function"
+        ? window.SharedWorkspace.apiUrl(path)
+        : path;
+    const response = await fetch(url, {
       method: options.method || "GET",
       headers: {
         "X-Invite-Code": inviteCode,

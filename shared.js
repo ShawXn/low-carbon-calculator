@@ -385,7 +385,7 @@
       headers["X-Admin-Password"] = settings.adminPassword;
     }
     if (settings.body) headers["Content-Type"] = "application/json";
-    const response = await fetch(path, {
+    const response = await fetch(resolveApiUrl(path), {
       method: settings.method || "GET",
       headers,
       body: settings.body ? JSON.stringify(settings.body) : undefined,
@@ -400,6 +400,14 @@
     return { ...payload, ok: response.ok && payload.ok !== false, status: response.status };
   }
 
+  function resolveApiUrl(path) {
+    const runtime = window.LowCarbonRuntime;
+    if (runtime && typeof runtime.apiUrl === "function") {
+      return runtime.apiUrl(path);
+    }
+    return path;
+  }
+
   function escapeHtml(value) {
     return String(value)
       .replaceAll("&", "&amp;")
@@ -410,6 +418,7 @@
   }
 
   window.SharedWorkspace = {
+    apiUrl: resolveApiUrl,
     localChanged,
     syncNow: syncFromServer,
   };
